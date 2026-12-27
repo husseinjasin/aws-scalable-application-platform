@@ -184,6 +184,12 @@ resource "aws_alb_listener" "http" {
 resource "aws_ecs_cluster" "main" {
   name = "retailtrack-cluster"
 
+  setting {
+    name  = "containerInsights"
+    value = "enabled"
+  }
+
+
   tags = {
     Name = "retailtrack-cluster"
   }
