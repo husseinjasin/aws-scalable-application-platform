@@ -1,0 +1,81 @@
+---
+name: RetailTrack CD
+
+on:
+  workflow_run:
+    workflows: ["RetailTrack CI"]
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Authenticate with AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          docker build \
+            -t $REGISTRY/retailtrack:$IMAGE_TAG \
+            ./application
+
+          docker push \
+            $REGISTRY/retailtrack:$IMAGE_TAG
+
+      - name: Update ECS task definition
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          IMAGE="$REGISTRY/retailtrack:$IMAGE_TAG"
+
+          aws ecs describe-task-definition \
+            --task-definition retailtrack-task \
+            --query taskDefinition > task-definition.json
+
+          jq --arg IMAGE "$IMAGE" \
+            '.containerDefinitions |= map(
+              if .name == "retailtrack" then .image = $IMAGE
+              else . end
+            ) |
+            del(.taskDefinitionArn, .revision, .status,
+                .requiresAttributes, .compatibilities,
+                .registeredAt, .registeredBy)' \
+            task-definition.json > new-task-definition.json
+
+          aws ecs register-task-definition \
+            --cli-input-json file://new-task-definition.json \
+            > registered-task.json
+
+          TASK_ARN=$(jq -r \
+            '.taskDefinition.taskDefinitionArn' \
+            registered-task.json)
+
+          aws ecs update-service \
+            --cluster retailtrack-cluster \
+            --service retailtrack-service \
+            --task-definition "$TASK_ARN"
